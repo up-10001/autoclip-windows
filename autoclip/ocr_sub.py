@@ -1,9 +1,12 @@
-"""画面英文字幕识别模块（Windows DirectML 真·显卡加速 + NVDEC 硬件解码版）。
+"""画面英文字幕识别模块（全样式通吃 + DirectML 显卡加速 + NVDEC 硬件解码版）。
 
-v2.0.1 彻底解决 CPU 100% / 显卡偷懒问题：
-- Windows 上改用 DirectML（onnxruntime-directml，基于系统原生 DX12），彻底告别 CUDA DLL 缺失静默退回 CPU 的坑，3060 显卡真正接管 OCR；
-- FFmpeg 抽帧启用 NVDEC 显卡硬件解码（-hwaccel cuda，失败自动回退），把 CPU 占用从 100% 降到 15% 以内；
-- 2fps 采样 + 字幕区膨胀掩码智能跳帧（阈值 0.58），3 分钟视频识别压缩至约 10-20 秒！
+v3.3.1 全面兼容各种英文字幕样式：
+- 彻底去掉“仅限纯白+纯黑描边”的死板限制，改用高对比度边缘活性检测，通吃：
+  * 白色黑边字幕、纯白无黑边/柔光阴影字幕（如白床单上的医院剧字幕）；
+  * 青蓝色/黄色/渐变色/卡拉OK逐词渐显字幕；
+  * 9:16 居中字幕、3:4 偏下字幕、1:1 底部字幕（扫描区扩至 42%~92%）；
+- 支持逐词渐显字幕自动前缀合并（避免一句拆成好几条半截）；
+- 自动测量原英文字幕纵坐标，让中文字幕紧贴其正下方不重叠。
 """
 
 from __future__ import annotations
@@ -44,7 +47,6 @@ def _get_ocr(log_cb: Optional[Callable[[str], None]] = None):
         except Exception:
             providers = []
 
-        # 优先 DirectML（Windows 原生 DX12 显卡加速，不依赖任何 CUDA DLL，3060 开箱即用）
         if "DmlExecutionProvider" in providers:
             try:
                 _OCR_INSTANCE = RapidOCR(
@@ -55,7 +57,7 @@ def _get_ocr(log_cb: Optional[Callable[[str], None]] = None):
                 )
                 _OCR_BACKEND = "3060显卡 DirectML GPU"
                 if log_cb:
-                    log_cb("已真正开启显卡 GPU 加速（DirectML）进行画面英文字幕识别！")
+                    log_cb("已开启显卡 GPU 加速（DirectML）进行全样式画面英文字幕识别！")
                 return _OCR_INSTANCE, _OCR_BACKEND
             except Exception as e:
                 if log_cb:
@@ -79,15 +81,19 @@ def _get_ocr(log_cb: Optional[Callable[[str], None]] = None):
         return _OCR_INSTANCE, _OCR_BACKEND
 
 
-def _extract_white_subtitle_mask(rgb: np.ndarray) -> np.ndarray:
-    mx = rgb.max(axis=2)
-    mn = rgb.min(axis=2)
-    white = (mn > 200) & ((mx - mn) < 40)
-    dark = mx < 100
-    dark_dil = dark.copy()
-    for d in (-4, -2, 2, 4):
-        dark_dil |= np.roll(dark, d, axis=0) | np.roll(dark, d, axis=1)
-    return white & dark_dil
+def _extract_subtitle_activity_mask(rgb: np.ndarray) -> np.ndarray:
+    """颜色无关的高对比度文字活性掩码：通吃纯白、无黑边柔光、青蓝/黄色/渐变特效英文字幕。"""
+    mx = rgb.max(axis=2).astype(np.int16)
+    # 局部亮度反差（相邻 3px 内存在明显明暗边沿，捕捉有阴影或无黑边的任意颜色高亮文字）
+    nb_min = np.minimum(
+        np.minimum(np.roll(mx, 3, axis=0), np.roll(mx, -3, axis=0)),
+        np.minimum(np.roll(mx, 3, axis=1), np.roll(mx, -3, axis=1)),
+    )
+    bright_with_edge = (mx > 165) & ((mx - nb_min) > 45)
+    # 同时兼容强饱和度彩色字幕（如青蓝/亮黄/发光卡拉OK字）
+    mn = rgb.min(axis=2).astype(np.int16)
+    vivid_text = (mx > 155) & ((mx - mn) > 70) & ((mx - nb_min) > 35)
+    return bright_with_edge | vivid_text
 
 
 def _dilate_mask(mask: np.ndarray) -> np.ndarray:
@@ -99,43 +105,59 @@ def _dilate_mask(mask: np.ndarray) -> np.ndarray:
 
 def _box_looks_like_subtitle(
     box: list[list[float]],
-    white_mask: np.ndarray,
     band_w: int,
+    band_h: int,
 ) -> bool:
+    """通用字幕框过滤器：放行任意颜色/对齐的英文字幕，仅过滤超大衣服印花与右下角解说小头像水印。"""
     xs = [p[0] for p in box]
     ys = [p[1] for p in box]
-    x0 = max(0, int(min(xs)))
-    x1 = min(band_w, int(max(xs)))
-    y0 = max(0, int(min(ys)))
-    y1 = min(white_mask.shape[0], int(max(ys)))
-    if x1 <= x0 + 4 or y1 <= y0 + 4:
+    x0, x1 = min(xs), max(xs)
+    y0, y1 = min(ys), max(ys)
+    bw = x1 - x0
+    bh = y1 - y0
+    if bw < 6 or bh < 5:
         return False
 
+    # 1. 过滤超大艺术字/衣服大印花（单行字幕高度不会超过扫描带高度的 26%）
+    if bh > band_h * 0.26:
+        return False
+
+    # 2. 过滤极角落贴边小台标/解说头像文字（如右下角 x>84% 且 y>78%）
     cx = (x0 + x1) / 2.0
-    if abs(cx - band_w / 2.0) > band_w * 0.34:
+    cy = (y0 + y1) / 2.0
+    if cx > band_w * 0.85 and cy > band_h * 0.78:
         return False
 
-    crop_mask = white_mask[y0:y1, x0:x1]
-    return float(crop_mask.mean()) >= 0.03
+    return True
 
 
 def _clean_ocr_english(text: str) -> str:
     text = re.sub(r"\s+", " ", text).strip()
-    if len(re.findall(r"[A-Za-z]", text)) < 2:
+    letters = re.findall(r"[A-Za-z]", text)
+    if len(letters) < 2:
+        return ""
+    # 过滤包含中文的误识（如画面自带的中文水印）
+    if re.search(r"[\u4e00-\u9fff]", text):
         return ""
     return text
 
 
-def _similar(a: str, b: str) -> float:
+def _similar_or_progressive(a: str, b: str) -> bool:
+    """判断两帧字幕是同一句，或是卡拉OK逐词渐显的延续（如 'What if the' -> 'What if the ocean'）。"""
     if not a or not b:
-        return 0.0
+        return False
     na = re.sub(r"[^a-z0-9]", "", a.lower())
     nb = re.sub(r"[^a-z0-9]", "", b.lower())
     if not na or not nb:
-        return 0.0
+        return False
     if na == nb:
-        return 1.0
-    return difflib.SequenceMatcher(None, na, nb).ratio()
+        return True
+    # 卡拉OK逐词渐显：前一句是后一句的前缀/子串（至少 4 个字母）
+    if len(na) >= 4 and (nb.startswith(na) or na in nb):
+        return True
+    if len(nb) >= 4 and (na.startswith(nb) or nb in na):
+        return True
+    return difflib.SequenceMatcher(None, na, nb).ratio() >= 0.70
 
 
 def _open_ffmpeg_frame_pipe(
@@ -184,16 +206,16 @@ def extract_onscreen_english_subtitles(
     sample_fps: float = 2.5,
     cancel_event: Optional[threading.Event] = None,
 ) -> tuple[list[RawSegment], Optional[float], Optional[float]]:
-    """极速扫描画面英文字幕区（DirectML GPU + NVDEC 硬件解码）。"""
+    """全样式极速扫描画面英文字幕区（42%~92%），通吃白色/彩色/无黑边/渐变/逐词渐显字幕。"""
     ocr, backend = _get_ocr(log_cb=log_cb)
     ffmpeg = find_ffmpeg_binary("ffmpeg")
     info = probe_video(video_path)
 
-    # 扩大扫描区间至 42%..84%：同时覆盖 9:16 居中英文字幕(46%-56%)、3:4 偏下字幕(64%-75%)与横屏底部字幕(75%-84%)
+    # 扫描区间 42%..92%：覆盖 9:16 居中(46%-56%)、3:4 偏下(64%-75%)、1:1/横屏底部(75%-90%)
     y0 = int(info.height * 0.42)
-    y1 = int(info.height * 0.84)
-    x0 = int(info.width * 0.04)
-    x1 = int(info.width * 0.96)
+    y1 = int(info.height * 0.92)
+    x0 = int(info.width * 0.03)
+    x1 = int(info.width * 0.97)
     bw = (x1 - x0) - ((x1 - x0) % 2)
     bh = (y1 - y0) - ((y1 - y0) % 2)
 
@@ -203,11 +225,11 @@ def extract_onscreen_english_subtitles(
     scale_h -= scale_h % 2
 
     if log_cb:
-        log_cb(f"正在极速扫描画面英文字幕（引擎：{backend}）：{video_path.name}")
+        log_cb(f"正在极速扫描画面英文字幕（全样式 · {backend}）：{video_path.name}")
 
     frame_bytes = scale_w * scale_h * 3
     total_est_frames = max(1, int(info.duration * sample_fps))
-    min_white_px = max(18, int(scale_w * scale_h * 0.0006))
+    min_active_px = max(20, int(scale_w * scale_h * 0.0005))
 
     proc = _open_ffmpeg_frame_pipe(
         ffmpeg, video_path, sample_fps, bw, bh, x0, y0, scale_w, scale_h, use_hwaccel=("GPU" in backend)
@@ -228,7 +250,6 @@ def extract_onscreen_english_subtitles(
         first_buf = proc.stdout.read(frame_bytes)
 
     frame_texts: list[tuple[float, str]] = []
-    # 记录每帧检测到的英文字幕在原视频中的顶部/底部位置百分比（用于自动将中文字幕紧贴原英文正下方）
     en_top_pcts: list[float] = []
     en_bottom_pcts: list[float] = []
     prev_dil_mask: Optional[np.ndarray] = None
@@ -249,20 +270,21 @@ def extract_onscreen_english_subtitles(
             frame_idx += 1
 
             rgb = np.frombuffer(buf, dtype=np.uint8).reshape(scale_h, scale_w, 3)
-            wmask = _extract_white_subtitle_mask(rgb)
-            wcount = int(wmask.sum())
+            amask = _extract_subtitle_activity_mask(rgb)
+            acount = int(amask.sum())
 
-            if wcount < min_white_px:
+            if acount < min_active_px:
                 cur_text = ""
                 prev_dil_mask = None
                 prev_text = ""
             else:
-                dil_mask = _dilate_mask(wmask)
+                dil_mask = _dilate_mask(amask)
                 reuse = False
-                if prev_dil_mask is not None and prev_text:
+                # 每隔 3 帧强制复检一次，确保卡拉OK逐词渐显能抓到最完整的句子
+                if prev_dil_mask is not None and prev_text and (frame_idx % 3 != 0):
                     inter = np.logical_and(prev_dil_mask, dil_mask).sum()
                     union = np.logical_or(prev_dil_mask, dil_mask).sum()
-                    if union > 0 and (inter / union) >= 0.58:
+                    if union > 0 and (inter / union) >= 0.72:
                         reuse = True
 
                 if reuse:
@@ -279,9 +301,9 @@ def extract_onscreen_english_subtitles(
                     if res:
                         for item in res:
                             box, txt, score = item[0], str(item[1]), float(item[2])
-                            if score < 0.50:
+                            if score < 0.45:
                                 continue
-                            if not _box_looks_like_subtitle(box, wmask, scale_w):
+                            if not _box_looks_like_subtitle(box, scale_w, scale_h):
                                 continue
                             cleaned = _clean_ocr_english(txt)
                             if cleaned:
@@ -293,7 +315,6 @@ def extract_onscreen_english_subtitles(
                     kept_lines.sort(key=lambda x: x[0])
                     cur_text = " ".join(x[3] for x in kept_lines).strip()
                     if kept_lines:
-                        # 换算回原视频完整高度的百分比（0~100）
                         band_top_y = min(x[1] for x in kept_lines) / max(scale_h, 1) * bh + y0
                         band_bot_y = max(x[2] for x in kept_lines) / max(scale_h, 1) * bh + y0
                         en_top_pcts.append(band_top_y / max(info.height, 1) * 100.0)
@@ -323,7 +344,7 @@ def extract_onscreen_english_subtitles(
             continue
         if raw_groups:
             g_start, g_end, g_txts = raw_groups[-1]
-            if (t - g_end) <= (step_dt * 1.6) and _similar(g_txts[-1], txt) >= 0.72:
+            if (t - g_end) <= (step_dt * 1.6) and _similar_or_progressive(g_txts[-1], txt):
                 raw_groups[-1] = (g_start, t + step_dt, g_txts + [txt])
                 continue
         raw_groups.append((t, t + step_dt, [txt]))
@@ -332,8 +353,11 @@ def extract_onscreen_english_subtitles(
     for g_start, g_end, g_txts in raw_groups:
         if (g_end - g_start) < 0.28 and len(g_txts) < 2:
             continue
+        # 优先选最完整（最长）且稳定出现的文本（兼容卡拉OK逐词渐显）
         counts = Counter(g_txts)
-        best_txt = max(counts.keys(), key=lambda s: (counts[s], len(s)))
+        max_len = max(len(s) for s in g_txts)
+        long_candidates = [s for s in counts.keys() if len(s) >= max_len * 0.85]
+        best_txt = max(long_candidates, key=lambda s: (counts[s], len(s)))
         segments.append(
             RawSegment(
                 index=len(segments) + 1,
@@ -344,12 +368,10 @@ def extract_onscreen_english_subtitles(
             )
         )
 
-    # 计算原英文字幕的稳定纵向范围（取中位数剔除偶发片头杂字，底部取 p88 兼容双行英文字幕）
     en_top_pct: Optional[float] = None
     en_bottom_pct: Optional[float] = None
     if len(en_bottom_pcts) >= 3:
         med_bot = float(np.median(en_bottom_pcts))
-        # 过滤偏离主字幕行超过 12% 的偶发片头/演职员表坐标
         valid_bots = [b for b in en_bottom_pcts if abs(b - med_bot) <= 12.0]
         valid_tops = [tp for tp, b in zip(en_top_pcts, en_bottom_pcts) if abs(b - med_bot) <= 12.0]
         if valid_bots:
